@@ -868,6 +868,7 @@ void UpdateQuestOverlay(RCtx* ctx);
 void UpdateGameState(RCtx* ctx);
 void ItemBarStep(RCtx* ctx);
 void ItemWheelStep(RCtx* ctx);  // (1.2: the item wheel, below)
+void IgProbeStep(RCtx* ctx);    // (IG mod, step 1: read-only, below)
 void TraceFilters();
 void EffectsApply(RCtx* ctx);
 void GrassApply(RCtx* ctx);
@@ -946,6 +947,7 @@ void Frame(RCtx* ctx, RFunc original) {
     ItemBarStep(ctx);
     ItemWheelStep(ctx);  // (1.2: the app's item wheel: the pouch read, a pick put on the bar)
     HuntAids::Frame(ctx);  // (monsters on the map, damage numbers: hunt_aids.cpp)
+    IgProbeStep(ctx);      // (IG mod, step 1: the hunter's action and height into the log)
 #ifndef __ANDROID__
     Presence::Frame(ctx);  // (where the player is, for the PC app's Discord Rich Presence: presence.cpp)
 #endif
@@ -4663,6 +4665,42 @@ u32 HookAddress(const RCodeInfo& info, const Hook& hook) {
         }
     }
     return hook.addr;
+}
+
+// IG mod, step 1 (added for a fan's Insect Glaive experiment): a read-only probe, nothing here writes to the game. A
+// line in log.txt (Share log sends it) at each change of the local hunter's action, and while its height moves, so that
+// the action numbers of the vault, the air attack and the landing can be read from a real hunt.
+void IgProbeStep(RCtx* ctx) {
+    static u32 last_hunter = 0, last_action = 0;
+    static float last_y = 0.0f;
+    static u64 last_frame = 0;
+    static int lines = 0;
+    if (lines >= 6000) {
+        return;  // (a long session: enough has been written)
+    }
+    int weapon = -1;
+    const u32 hunter = LocalHunter(ctx, &weapon);
+    if (!hunter) {
+        last_hunter = 0;
+        return;
+    }
+    const u32 state = rd32(ctx, hunter + HUNTER_STATE);
+    if (!HeapPointer(state)) {
+        return;
+    }
+    const u32 action = rd16(ctx, hunter + HUNTER_ACTION);
+    const float y = ReadF32(ctx, state + HUNTER_POINT + 4);
+    const bool changed = hunter != last_hunter || action != last_action;
+    const bool moved = std::fabs(y - last_y) > 3.0f && frames - last_frame >= 3;
+    if (!changed && !moved) {
+        return;
+    }
+    last_hunter = hunter, last_action = action, last_y = y, last_frame = frames;
+    ++lines;
+    // (y is the camera's copy of the hunter's place, unit_y the unit's own: which of the two to write later)
+    LogInfo("IGPROBE f={} w={} act={:04x} x={:.1f} y={:.1f} z={:.1f} unit_y={:.1f}", frames, weapon, action,
+            ReadF32(ctx, state + HUNTER_POINT), y, ReadF32(ctx, state + HUNTER_POINT + 8),
+            ReadF32(ctx, hunter + UNIT_POSITION + 4));
 }
 
 } // namespace
