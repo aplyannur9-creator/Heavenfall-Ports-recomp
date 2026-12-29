@@ -495,6 +495,18 @@ void SetHitsHooked(bool on) {
 void PartDamage(RCtx* ctx, void (*original)(RCtx*)) {
     const u32 monster = ctx->r[0], lr = ctx->r[14], attack = ctx->r[4];
     const int total = static_cast<s32>(ctx->r[2]);
+    // (IG mod, step 1: read-only, every hit of the hit step, to learn which of them are this hunter's own: r6 the
+    // attacker when the hit is a hunter's own, obj and owner the hit record's, as the Heavenfall mod's hit_owner.h reads
+    // them)
+    if (lr == HIT_STEP_RETURN && HeapPointer(monster) && DataPointer(attack) && total > 0) {
+        static int ig_hits = 0;
+        if (ig_hits < 2000) {
+            ++ig_hits;
+            Log(fmt::format("IGPROBE hit total={} r6={:08X} obj={} owner={:08X} by={} kind={:x}", total, ctx->r[6],
+                            rd8(ctx, attack + 0x10), rd32(ctx, attack + 0x68), rd8(ctx, attack + 0x66),
+                            rd8(ctx, attack + AT_KIND)));
+        }
+    }
     if (options.damage_numbers && lr == HIT_STEP_RETURN && HeapPointer(monster) && DataPointer(attack) && total > 0 &&
         hits.size() < MAX_HITS) {
         // the step's own parts of the total (0x00beb658: raw x the critical's multiplier, then + the element's), still

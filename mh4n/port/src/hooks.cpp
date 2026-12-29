@@ -4669,9 +4669,11 @@ u32 HookAddress(const RCodeInfo& info, const Hook& hook) {
 
 // IG mod, step 1 (added for a fan's Insect Glaive experiment): a read-only probe, nothing here writes to the game. A
 // line in log.txt (Share log sends it) at each change of the local hunter's action, and while its height moves, so that
-// the action numbers of the vault, the air attack and the landing can be read from a real hunt.
+// the action numbers of the vault, the air attack and the landing can be read from a real hunt. grp and num are the pair
+// the game's own start of an action takes (0x00b1c6f0 in the EUR executable), cls the weapon class at p + 0x31 (13 the
+// Insect Glaive in the Heavenfall mod's numbering), act the number the hunter's virtual 33 gives.
 void IgProbeStep(RCtx* ctx) {
-    static u32 last_hunter = 0, last_action = 0;
+    static u32 last_hunter = 0, last_action = 0, last_pair = 0;
     static float last_y = 0.0f;
     static u64 last_frame = 0;
     static int lines = 0;
@@ -4689,16 +4691,19 @@ void IgProbeStep(RCtx* ctx) {
         return;
     }
     const u32 action = rd16(ctx, hunter + HUNTER_ACTION);
+    const u32 group = rd8(ctx, state + 0x371), number = rd16(ctx, state + 0x372);
+    const u32 pair = group << 16 | number;
     const float y = ReadF32(ctx, state + HUNTER_POINT + 4);
-    const bool changed = hunter != last_hunter || action != last_action;
+    const bool changed = hunter != last_hunter || action != last_action || pair != last_pair;
     const bool moved = std::fabs(y - last_y) > 3.0f && frames - last_frame >= 3;
     if (!changed && !moved) {
         return;
     }
-    last_hunter = hunter, last_action = action, last_y = y, last_frame = frames;
+    last_hunter = hunter, last_action = action, last_pair = pair, last_y = y, last_frame = frames;
     ++lines;
     // (y is the camera's copy of the hunter's place, unit_y the unit's own: which of the two to write later)
-    LogInfo("IGPROBE f={} w={} act={:04x} x={:.1f} y={:.1f} z={:.1f} unit_y={:.1f}", frames, weapon, action,
+    LogInfo("IGPROBE f={} h={:08X} w={} cls={} st={} grp={} num={:02x} act={:04x} x={:.1f} y={:.1f} z={:.1f} unit_y={:.1f}",
+            frames, hunter, weapon, rd8(ctx, state + 0x31), rd8(ctx, state + 0x370), group, number, action,
             ReadF32(ctx, state + HUNTER_POINT), y, ReadF32(ctx, state + HUNTER_POINT + 8),
             ReadF32(ctx, hunter + UNIT_POSITION + 4));
 }
