@@ -97,6 +97,7 @@
 0x00b67070 FN_AFTER_SET_ACTION                  # hooks.cpp
 0x00b185c8 FN_ROLL_REFUSED                      # hooks.cpp
 0x00b0d734 FN_ROLL                              # hooks.cpp
+0x00b23c48 FN_IG_ACT_START                      # hooks.cpp
 0x00ef32b4 REWARDS_SCREEN                       # hooks.cpp
 0x00af7954 FN_REWARDS_HAS_HUNTER                # hooks.cpp
 0x00fcf7ec ITEM_BOX_OWNER                       # hooks.cpp

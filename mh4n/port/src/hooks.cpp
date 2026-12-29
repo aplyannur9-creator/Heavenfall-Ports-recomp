@@ -1859,6 +1859,7 @@ std::atomic<u32> host_triggers{0};  // SetHostTriggers: ZL 0x400 and ZR 0x800, a
 void ItemBarHold(RCtx* ctx);  // (the item bar by touch, below)
 void LockShotStep(RCtx* ctx, u32 held);  // (a bow's or a bowgun's shot to the monster locked on, below)
 void QolPadStep(RCtx* ctx, u32 pad);  // (jM5557's comforts, below)
+void IgBounceStep(RCtx* ctx, u32 pad);  // (IG mod, step 2: below)
 void EventSkipStep(RCtx* ctx, u32 held);  // (A on an event scene, below)
 
 void MhPadUpdate(RCtx* ctx, RFunc original) {
@@ -1887,6 +1888,7 @@ void MhPadUpdate(RCtx* ctx, RFunc original) {
     }
     ItemBarHold(ctx);
     QolPadStep(ctx, pad);
+    IgBounceStep(ctx, pad);
     EventSkipStep(ctx, rd32(ctx, pad + SPAD_HELD));
     Online::PadStep(ctx, rd32(ctx, pad + SPAD_HELD));  // (L / R at the hall's counter: online.cpp)
     LockShotStep(ctx, held);
@@ -4673,7 +4675,7 @@ u32 HookAddress(const RCodeInfo& info, const Hook& hook) {
 // the game's own start of an action takes (0x00b1c6f0 in the EUR executable), cls the weapon class at p + 0x31 (13 the
 // Insect Glaive in the Heavenfall mod's numbering), act the number the hunter's virtual 33 gives.
 void IgProbeStep(RCtx* ctx) {
-    static u32 last_hunter = 0, last_action = 0, last_pair = 0;
+    static u32 last_hunter = 0, last_action = 0, last_pair = 0, last_phase = 0;
     static float last_y = 0.0f;
     static u64 last_frame = 0;
     static int lines = 0;
@@ -4693,19 +4695,71 @@ void IgProbeStep(RCtx* ctx) {
     const u32 action = rd16(ctx, hunter + HUNTER_ACTION);
     const u32 group = rd8(ctx, state + 0x371), number = rd16(ctx, state + 0x372);
     const u32 pair = group << 16 | number;
+    const u32 phase = rd8(ctx, state + 5);  // (the action's step, back to 0 at each start)
     const float y = ReadF32(ctx, state + HUNTER_POINT + 4);
-    const bool changed = hunter != last_hunter || action != last_action || pair != last_pair;
+    const bool changed = hunter != last_hunter || action != last_action || pair != last_pair ||
+                         phase != last_phase;
     const bool moved = std::fabs(y - last_y) > 3.0f && frames - last_frame >= 3;
     if (!changed && !moved) {
         return;
     }
-    last_hunter = hunter, last_action = action, last_pair = pair, last_y = y, last_frame = frames;
+    last_hunter = hunter, last_action = action, last_pair = pair, last_phase = phase, last_y = y, last_frame = frames;
     ++lines;
     // (y is the camera's copy of the hunter's place, unit_y the unit's own: which of the two to write later)
-    LogInfo("IGPROBE f={} h={:08X} w={} cls={} st={} grp={} num={:02x} act={:04x} x={:.1f} y={:.1f} z={:.1f} unit_y={:.1f}",
-            frames, hunter, weapon, rd8(ctx, state + 0x31), rd8(ctx, state + 0x370), group, number, action,
+    LogInfo("IGPROBE f={} h={:08X} w={} cls={} st={} grp={} num={:02x} ph={} act={:04x} x={:.1f} y={:.1f} z={:.1f} unit_y={:.1f}",
+            frames, hunter, weapon, rd8(ctx, state + 0x31), rd8(ctx, state + 0x370), group, number, phase, action,
             ReadF32(ctx, state + HUNTER_POINT), y, ReadF32(ctx, state + HUNTER_POINT + 8),
             ReadF32(ctx, hunter + UNIT_POSITION + 4));
+}
+
+// IG mod, step 2: a first, manual test of the bounce. With an Insect Glaive (13), a press of B while the hunter is in the
+// air in one of the weapon's own actions (group 4) starts the vault again (number 0x12, as the probe's log of a vault
+// shows it), through the start the game's own actions use: at most IG_MAX_BOUNCES a time in the air. For play offline: a
+// start is sent to the other hunters like any other.
+GameAddr FN_IG_ACT_START{0x00b23c48};  // (hunter, group, number, flags): starts an action, through 0x00b1c6a0
+constexpr int IG_WEAPON = 13;
+constexpr u32 IG_VAULT = 0x12, IG_START_FLAGS = 0xc;  // (the flags the Heavenfall mod starts its actions with)
+constexpr u32 IG_STANCE_GROUND = 0, IG_STANCE_AIR = 2, IG_WEAPON_GROUP = 4;
+constexpr int IG_MAX_BOUNCES = 5;
+constexpr u64 IG_SETTLE_FRAMES = 45;  // (the vault started again begins with its plant on the ground's stance)
+constexpr u32 IG_BUTTON_B = 0x4000;
+
+void IgBounceStep(RCtx* ctx, u32 pad) {
+    static u32 last_hunter = 0;
+    static int bounces = 0;
+    static u64 bounced_at = 0;
+    int weapon = -1;
+    const u32 hunter = LocalHunter(ctx, &weapon);
+    if (hunter != last_hunter) {
+        last_hunter = hunter, bounces = 0;
+    }
+    if (!hunter || weapon != IG_WEAPON) {
+        return;
+    }
+    const u32 state = rd32(ctx, hunter + HUNTER_STATE);
+    if (!HeapPointer(state)) {
+        return;
+    }
+    const u32 stance = rd8(ctx, state + STATE_REST_MODE);
+    if (stance == IG_STANCE_GROUND && frames - bounced_at > IG_SETTLE_FRAMES) {
+        bounces = 0;
+    }
+    if (stance == IG_STANCE_GROUND || !(rd32(ctx, pad + SMHPAD_PRESSED) & IG_BUTTON_B)) {
+        return;  // (on the ground B is the roll, as ever)
+    }
+    const u32 group = rd8(ctx, state + STATE_MODE);
+    const u32 number = rd16(ctx, state + STATE_MODE_ACTION);
+    if (stance != IG_STANCE_AIR || group != IG_WEAPON_GROUP || bounces >= IG_MAX_BOUNCES ||
+        CallGame(ctx, FN_IS_LOCAL, {hunter}) == 0) {
+        LogInfo("IGPROBE b st={} grp={} num={:02x} bounces={}: no bounce", stance, group, number, bounces);
+        return;
+    }
+    ++bounces;
+    bounced_at = frames;
+    const u32 answer = CallGame(ctx, FN_IG_ACT_START, {hunter, IG_WEAPON_GROUP, IG_VAULT, IG_START_FLAGS});
+    LogInfo("IGPROBE bounce {} from num={:02x} y={:.1f}: answer {}, now st={} grp={} num={:02x} ph={}", bounces, number,
+            ReadF32(ctx, state + HUNTER_POINT + 4), answer, rd8(ctx, state + STATE_REST_MODE), rd8(ctx, state + STATE_MODE),
+            rd16(ctx, state + STATE_MODE_ACTION), rd8(ctx, state + 5));
 }
 
 } // namespace
