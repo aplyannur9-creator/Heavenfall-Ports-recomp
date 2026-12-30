@@ -86,6 +86,9 @@ void SetLog(void (*log)(const std::string& line));
 bool HitKindsKnown();
 void SetHitsHooked(bool on);
 
+/// (IG mod) The hunter whose weapon hit a monster since the last call, or 0.
+std::uint32_t IgTakeHit();
+
 /// The hook of the monster's part damage (0x00921f3c, uEnemy::addPartDamage(monster, part, total, kind)), which the hit
 /// step 0x00be9c14 calls once per hit with the hit's total: what the hit was, read from the step's own state.
 void PartDamage(RCtx* ctx, void (*original)(RCtx*));

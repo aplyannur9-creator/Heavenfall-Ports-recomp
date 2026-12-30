@@ -492,6 +492,15 @@ void SetHitsHooked(bool on) {
     hits_hooked = on;
 }
 
+// (IG mod) the attacker of the last hit a hunter's weapon made (the hit record's maker 0: not a kinsect, not a shell)
+static std::uint32_t ig_hit_by = 0;
+
+std::uint32_t IgTakeHit() {
+    const std::uint32_t by = ig_hit_by;
+    ig_hit_by = 0;
+    return by;
+}
+
 void PartDamage(RCtx* ctx, void (*original)(RCtx*)) {
     const u32 monster = ctx->r[0], lr = ctx->r[14], attack = ctx->r[4];
     const int total = static_cast<s32>(ctx->r[2]);
@@ -499,6 +508,9 @@ void PartDamage(RCtx* ctx, void (*original)(RCtx*)) {
     // is a hunter's own, obj and owner the hit record's, as the Heavenfall mod's hit_owner.h reads them. From any caller:
     // with Heavenfall's Damage Numbers the hit step's call goes through the mod's stub, so lr is not HIT_STEP_RETURN)
     if (HeapPointer(monster) && DataPointer(attack) && total > 0) {
+        if (rd8(ctx, attack + 0x10) == 0 && HeapPointer(ctx->r[6])) {
+            ig_hit_by = ctx->r[6];
+        }
         static int ig_hits = 0;
         if (ig_hits < 2000) {
             ++ig_hits;
