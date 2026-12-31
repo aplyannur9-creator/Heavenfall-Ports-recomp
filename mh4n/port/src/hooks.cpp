@@ -14,6 +14,7 @@
 #include "viewport_region.h"  // (where a 3D view framed by the HUD goes in the wide picture)
 #include "yield_table.h"  // heavenfall: the app's settings that yield to Heavenfall's code mod
 #include "online.h"  // (MHGU's online options: the monsters' health by the hunters, 1.0.3)
+#include "ig_bounce.h"  // (IG mod: the Insect Glaive bounce, a fan's experiment)
 
 #include <algorithm>
 #include <atomic>
@@ -1859,7 +1860,7 @@ std::atomic<u32> host_triggers{0};  // SetHostTriggers: ZL 0x400 and ZR 0x800, a
 void ItemBarHold(RCtx* ctx);  // (the item bar by touch, below)
 void LockShotStep(RCtx* ctx, u32 held);  // (a bow's or a bowgun's shot to the monster locked on, below)
 void QolPadStep(RCtx* ctx, u32 pad);  // (jM5557's comforts, below)
-void IgBounceStep(RCtx* ctx, u32 pad);  // (IG mod, step 3: below)
+void IgBounceStep(RCtx* ctx, u32 pad);  // (IG mod: the Insect Glaive bounce, below)
 void EventSkipStep(RCtx* ctx, u32 held);  // (A on an event scene, below)
 
 void MhPadUpdate(RCtx* ctx, RFunc original) {
@@ -4712,114 +4713,53 @@ void IgProbeStep(RCtx* ctx) {
             ReadF32(ctx, hunter + UNIT_POSITION + 4));
 }
 
-// IG mod, step 3 (added for a fan's Insect Glaive experiment): the bounce. Starting the vault again in the air does not
-// do it: the vault first plants its pole on the ground, so the hunter falls (the step 2 log). So the bounce starts the
-// vault's action, takes it straight to its step in the air (p + 5 = 3, with that step's motion) and moves the hunter
-// along an arc of its own, as the vault's arc goes in that log. It happens by itself when the local hunter's weapon hits
-// a monster in an air attack, or with B in the air to try it, at most IG_MAX_BOUNCES times before landing. For play
-// offline: an action's start is sent to the other hunters like any other.
+// IG mod, step 4 (added for a fan's Insect Glaive experiment): the bounce, its logic in ig_bounce.h; here the game it
+// works on. It happens when the local hunter's weapon hits a monster in an air attack, or with B in the air to try it,
+// at most five times before landing. For play offline: an action's start is sent to the other hunters like any other.
 GameAddr FN_IG_ACT_START{0x00b23c48};  // (hunter, group, number, flags): starts an action, through 0x00b1c6a0
 GameAddr FN_IG_MOTION{0x00b0c6b0};     // (hunter, motion; s0 blend): plays a motion
 constexpr int IG_WEAPON = 13;
-constexpr u32 IG_VAULT = 0x12, IG_START_FLAGS = 0xc;  // (the flags the Heavenfall mod starts its actions with)
-constexpr u32 IG_STANCE_GROUND = 0, IG_STANCE_AIR = 2, IG_WEAPON_GROUP = 4;
-constexpr u32 IG_PHASE = 5, IG_VAULT_AIR_PHASE = 3, IG_MOTION_VAULT_AIR = 0x51c;
-constexpr int IG_MAX_BOUNCES = 5;
-constexpr u64 IG_SETTLE_FRAMES = 45;  // (on the ground this long after the last bounce: they count again)
-constexpr u32 IG_BUTTON_B = 0x4000;
-constexpr float IG_BOUNCE_SPEED = 22.0f, IG_GRAVITY = 1.45f, IG_FASTEST_FALL = -40.0f;  // height a frame
-constexpr int IG_ARC_LIMIT = 90;  // (frames: an arc that has not landed by then is ended on the spot)
-constexpr float IG_SINK = 10.0f;  // (the arc never goes further below the height last stood at)
+constexpr u32 IG_START_FLAGS = 0xc;  // (the flags the Heavenfall mod starts its actions with)
 
-// The air attacks a hit of which bounces (the logs': 0x11 and 0x1a, and 0x2a, 0x2b, which follow a vault too). Not the
-// mount's own stabs (0x67 to 0x69).
-bool IgAirAttack(u32 number) {
-    return number == 0x11 || number == 0x1a || number == 0x2a || number == 0x2b;
-}
-
-void IgWriteY(RCtx* ctx, u32 hunter, u32 state, float y) {
-    WriteF32(ctx, state + HUNTER_POINT + 4, y);
-    WriteF32(ctx, hunter + UNIT_POSITION + 4, y);
-}
+// The game, as ig_bounce.h reaches it.
+struct IgGame {
+    RCtx* ctx;
+    u32 U8(u32 a) const { return rd8(ctx, a); }
+    u32 U16(u32 a) const { return rd16(ctx, a); }
+    float F32(u32 a) const { return ReadF32(ctx, a); }
+    void Set8(u32 a, u32 v) const { wr8(ctx, a, v); }
+    void SetF32(u32 a, float v) const { WriteF32(ctx, a, v); }
+    void StartAction(u32 hunter, u32 group, u32 number) const {
+        CallGame(ctx, FN_IG_ACT_START, {hunter, group, number, IG_START_FLAGS});
+    }
+    void PlayMotion(u32 hunter, u32 motion) const {
+        const auto vfp = ctx->f;
+        ctx->f.s[0] = 0.0f;  // (no blend)
+        CallGame(ctx, FN_IG_MOTION, {hunter, motion});
+        ctx->f = vfp;
+    }
+    void EndAction(u32 hunter, u32 record) const {  // (to the ground's neutral action, as the patches end one)
+        wr8(ctx, record + STATE_REST_MODE, 0);
+        CallGame5(ctx, FN_SET_ACTION, {hunter, 0, 4, 0}, 0);
+        CallGame(ctx, FN_AFTER_SET_ACTION, {hunter});
+    }
+    bool IsLocal(u32 hunter) const { return CallGame(ctx, FN_IS_LOCAL, {hunter}) != 0; }
+    void Log(const std::string& line) const { LogInfo("IGPROBE {}", line); }
+};
 
 void IgBounceStep(RCtx* ctx, u32 pad) {
-    static u32 last_hunter = 0;
-    static int bounces = 0, arc = -1;  // arc: frames into the bounce under way, -1 none
-    static u64 bounced_at = 0;
-    static float written = 0.0f, floor_y = -1.0e9f;  // floor_y: the height last stood at
+    static Ig::Bounce bounce;
     const u32 hit_by = HuntAids::IgTakeHit();  // (whose weapon hit a monster since the last step, or 0)
     int weapon = -1;
     const u32 hunter = LocalHunter(ctx, &weapon);
-    if (hunter != last_hunter) {
-        last_hunter = hunter, bounces = 0, arc = -1, floor_y = -1.0e9f;
-    }
-    if (!hunter || weapon != IG_WEAPON) {
-        return;
-    }
-    const u32 state = rd32(ctx, hunter + HUNTER_STATE);
+    const u32 state = hunter && weapon == IG_WEAPON ? rd32(ctx, hunter + HUNTER_STATE) : 0;
     if (!HeapPointer(state)) {
+        bounce.Reset();
         return;
     }
-    const u32 stance = rd8(ctx, state + STATE_REST_MODE);
-    const u32 group = rd8(ctx, state + STATE_MODE);
-    const u32 number = rd16(ctx, state + STATE_MODE_ACTION);
-    const float y = ReadF32(ctx, state + HUNTER_POINT + 4);
-    if (stance == IG_STANCE_GROUND) {
-        floor_y = y;
-    }
-    if (stance == IG_STANCE_GROUND && frames - bounced_at > IG_SETTLE_FRAMES) {
-        bounces = 0, arc = -1;
-    }
-
-    if (arc >= 0) {
-        if (stance != IG_STANCE_AIR || group != IG_WEAPON_GROUP || number != IG_VAULT) {
-            LogInfo("IGPROBE arc over at {}: st={} grp={} num={:02x} y={:.1f}", arc, stance, group, number, y);
-            arc = -1;  // (another action has taken over: an attack, a hit taken, the landing)
-        } else if (++arc > IG_ARC_LIMIT) {
-            LogInfo("IGPROBE arc over: too long, y={:.1f}", y);
-            arc = -1;
-            wr8(ctx, state + STATE_REST_MODE, IG_STANCE_GROUND);
-            CallGame5(ctx, FN_SET_ACTION, {hunter, IG_STANCE_GROUND, 4, 0}, 0);
-            CallGame(ctx, FN_AFTER_SET_ACTION, {hunter});
-        } else {
-            const float moved = y - written;  // what the game's own step moved the hunter since the last write
-            const float speed = std::max(IG_BOUNCE_SPEED - IG_GRAVITY * static_cast<float>(arc), IG_FASTEST_FALL);
-            if (speed < -IG_BOUNCE_SPEED && moved < -1.0f) {
-                LogInfo("IGPROBE arc over at {}: the game's own fall goes on from y={:.1f}", arc, y);
-                arc = -1;  // (back at the height it began with)
-            } else {
-                written = std::max(y + speed, floor_y - IG_SINK) - moved;  // (the game's next step undone ahead)
-                IgWriteY(ctx, hunter, state, written);
-                if (arc % 3 == 0) {
-                    LogInfo("IGPROBE arc {} y={:.1f} moved={:.1f} speed={:.1f}", arc, y, moved, speed);
-                }
-            }
-        }
-    }
-
-    const bool by_b = stance == IG_STANCE_AIR && (rd32(ctx, pad + SMHPAD_PRESSED) & IG_BUTTON_B) != 0;
-    const bool by_hit = hit_by == hunter && IgAirAttack(number);
-    if (!(by_b || by_hit) || stance != IG_STANCE_AIR || group != IG_WEAPON_GROUP) {
-        return;
-    }
-    if (!(IgAirAttack(number) || number == IG_VAULT) || bounces >= IG_MAX_BOUNCES ||
-        CallGame(ctx, FN_IS_LOCAL, {hunter}) == 0) {
-        LogInfo("IGPROBE b num={:02x} bounces={}: no bounce", number, bounces);
-        return;
-    }
-    ++bounces;
-    bounced_at = frames;
-    CallGame(ctx, FN_IG_ACT_START, {hunter, IG_WEAPON_GROUP, IG_VAULT, IG_START_FLAGS});
-    wr8(ctx, state + STATE_REST_MODE, IG_STANCE_AIR);
-    wr8(ctx, state + IG_PHASE, IG_VAULT_AIR_PHASE);
-    const auto vfp = ctx->f;
-    ctx->f.s[0] = 0.0f;  // (no blend)
-    CallGame(ctx, FN_IG_MOTION, {hunter, IG_MOTION_VAULT_AIR});
-    ctx->f = vfp;
-    arc = 0, written = y;
-    LogInfo("IGPROBE bounce {} by {} from num={:02x} y={:.1f}: now grp={} num={:02x} ph={} act={:04x}", bounces,
-            by_hit ? "hit" : "B", number, y, rd8(ctx, state + STATE_MODE), rd16(ctx, state + STATE_MODE_ACTION),
-            rd8(ctx, state + IG_PHASE), rd16(ctx, hunter + HUNTER_ACTION));
+    IgGame game{ctx};
+    bounce.Step(game, {hunter, state, hunter + UNIT_POSITION, state + HUNTER_POINT, rd32(ctx, pad + SMHPAD_PRESSED),
+                       rd32(ctx, pad + SPAD_HELD), hit_by == hunter});
 }
 
 } // namespace
