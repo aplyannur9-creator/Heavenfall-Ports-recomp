@@ -4713,9 +4713,10 @@ void IgProbeStep(RCtx* ctx) {
             ReadF32(ctx, hunter + UNIT_POSITION + 4));
 }
 
-// IG mod, step 4 (added for a fan's Insect Glaive experiment): the bounce, its logic in ig_bounce.h; here the game it
-// works on. It happens when the local hunter's weapon hits a monster in an air attack, or with B in the air to try it,
-// at most five times before landing. For play offline: an action's start is sent to the other hunters like any other.
+// IG mod, step 5 (added for a fan's Insect Glaive experiment): the air moves, their logic in ig_bounce.h; here the game
+// they work on. A bounce happens when the local hunter's weapon hits a monster in an air attack, or with B in the air to
+// try it, at most five times before landing; A in a vault is a lunging slash. For play offline: an action's start is
+// sent to the other hunters like any other.
 GameAddr FN_IG_ACT_START{0x00b23c48};  // (hunter, group, number, flags): starts an action, through 0x00b1c6a0
 GameAddr FN_IG_MOTION{0x00b0c6b0};     // (hunter, motion; s0 blend): plays a motion
 constexpr int IG_WEAPON = 13;

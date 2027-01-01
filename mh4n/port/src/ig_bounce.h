@@ -1,16 +1,17 @@
 #pragma once
 
-// IG mod, step 4 (added for a fan's Insect Glaive experiment): the bounce. The logic only: the game is reached through
-// G (hooks.cpp gives the real one, port/tests/ig_bounce_test.cpp a pretend one).
+// IG mod, step 5 (added for a fan's Insect Glaive experiment): the air moves, after Monster Hunter World's. The logic
+// only: the game is reached through G (hooks.cpp gives the real one, port/tests/ig_bounce_test.cpp a pretend one).
 //
 // What the play logs showed. The vault (group 4, number 0x12) plants its pole, lifts off, and is then in the air (phase
 // 3). Starting it again mid-air makes the hunter fall, as it plants on the ground first; jumped straight to phase 3 the
-// hunter flies, but the game then reads no attack button. The flight is ballistic: a speed the game keeps, losing 1.467
-// of height a frame each frame, 12 a frame forward in a vault, and the vault's air attack (0x11) flies on with it.
+// hunter flies, but the game then reads no attack button. The flight is the hunter's speed (three floats, at hunter+a2b8
+// in the build played: a unit a 1/60 s, found by watching a vault), which the game moves it by and pulls down: -0.5, a
+// unit a 1/60 s, each 1/60 s.
 //
-// So the bounce jumps to phase 3, gives the hunter a new speed, and starts the air attack on X or A itself. The speed's
-// place in memory is found by watching a vault: the three floats that equal the hunter's own step, frame after frame.
-// Until it is found, the hunter is moved along the arc from here instead.
+// So the bounce jumps to phase 3 and writes a new speed, X or A after it start the air attack from here, and A makes
+// that attack lunge forward. Each frame the game pulls, the speed is corrected by what the move's own pull differs from
+// the game's. The numbers are World's vault dance and advancing slash, as the MHWI Insect Glaive mod for MHGU has them.
 
 #include <algorithm>
 #include <cmath>
@@ -24,18 +25,28 @@ namespace Port::Ig {
 
 constexpr std::uint32_t kPhase = 0x5, kStance = 0x370, kGroup = 0x371, kNumber = 0x372;  // of the player record
 constexpr std::uint32_t kFrameTime = 0x14;  // of the hunter (f32): its time a frame, 1 for 1/60 s
-constexpr std::uint32_t kGroundStance = 0, kAirStance = 2, kWeaponGroup = 4;
-constexpr std::uint32_t kVault = 0x12, kVaultAttack = 0x11, kLeap = 0x05, kAirPhase = 3, kVaultAirMotion = 0x51c;
+constexpr std::uint32_t kGroundStance = 0, kAirStance = 2, kWeaponGroup = 4, kFallGroup = 2;
+constexpr std::uint32_t kVault = 0x12, kVaultAttack = 0x11, kLeap = 0x05, kFall = 0x19, kMountStab = 0x67;  // (0x67-69)
+constexpr std::uint32_t kAirPhase = 3, kVaultAirMotion = 0x51c;
 constexpr std::uint32_t kPadR = 0x200, kPadX = 0x1000, kPadA = 0x2000, kPadB = 0x4000;
+
+// A move in the air: the speed up it starts with, the pull going up and coming down, the speed forward (units, seconds)
+struct Arc {
+    float up, rise, fall, ahead;
+};
+constexpr Arc kDance{1680.0f, 2940.0f, 1400.0f, 140.0f};    // the vault dance off a monster
+constexpr Arc kAdvance{286.0f, 1437.0f, 1437.0f, 780.0f};  // the advancing slash (A)
+constexpr float kFloat = 1400.0f;          // the pull coming down from a vault
+constexpr float kGamePull = 1800.0f;       // the game's own
+constexpr float kFastestFall = -1800.0f;   // of an arc moved from here
+constexpr float kSink = 10.0f;             // it goes no further below the height last stood at
 constexpr int kMaxBounces = 5;
-constexpr float kSpeed = 24.0f, kGravity = 1.467f, kFastestFall = -30.0f;  // height a frame (gravity: the game's)
-constexpr float kDrift = 2.0f;    // forward a frame at most, so that the bounce stays by the monster
-constexpr float kSink = 10.0f;    // an arc moved from here goes no further below the height last stood at
-constexpr int kDrivenLimit = 90;  // frames: an arc moved from here not landed by then is ended
-constexpr int kLanded = 3;        // frames on the ground after which the bounces count again
+constexpr int kDrivenLimit = 150;          // frames: an arc moved from here not landed by then is ended
+constexpr int kLanded = 3;                 // frames on the ground after which the bounces count again
+constexpr int kAdvanceFrames = 3;          // frames the lunge's speed is written (the attack's start holds one)
 constexpr std::uint32_t kHunterSpan = 0xa340, kRecordSpan = 0x700;  // where the speed is looked for
-constexpr std::uint32_t kModsSpeed = 0xcb8;  // where the mod has a character's speed (then its fall): logged to see
 constexpr std::size_t kSpots = 16;
+constexpr float kNotWritten = -1.0e9f;
 
 struct Vec {
     float x = 0.0f, y = 0.0f, z = 0.0f;
@@ -57,8 +68,9 @@ class Bounce {
 public:
     /// Forgets the flight under way (another hunter, another weapon). What was learnt of the speed's place is kept.
     void Reset() {
-        hunter_ = 0, mode_ = Mode::None, bounces_ = 0, ground_ = 0, confirms_ = 0, watched_ = 0;
-        bounced_ = false, have_last_ = false, floor_ = -1.0e9f;
+        hunter_ = 0, mode_ = Mode::None, bounces_ = 0, ground_ = 0, confirms_ = 0, watched_ = 0, advance_ = -1;
+        bounced_ = false, attacked_ = false, have_last_ = false, floor_ = -1.0e9f;
+        Unwrite();
     }
     bool found() const { return locked_; }
     bool driving() const { return mode_ == Mode::Driven; }
@@ -78,7 +90,8 @@ public:
         const std::uint32_t stance = g.U8(in.record + kStance), group = g.U8(in.record + kGroup);
         const std::uint32_t number = g.U16(in.record + kNumber), phase = g.U8(in.record + kPhase);
         if (stance == kGroundStance) {
-            floor_ = at.y, bounced_ = false, mode_ = Mode::None;
+            floor_ = at.y, bounced_ = false, mode_ = Mode::None, advance_ = -1;
+            Unwrite();
             if (++ground_ >= kLanded) {
                 if (watched_ > 0 && !locked_) {
                     Say(g, "speed not found yet: %d frames watched", watched_);
@@ -89,53 +102,84 @@ public:
             ground_ = 0;
         }
         const bool in_air = stance == kAirStance && group == kWeaponGroup;  // (in one of the weapon's actions)
-        const bool vaulting = in_air && number == kVault;
+        bool vaulting = in_air && number == kVault, attacking = in_air && number == kVaultAttack;
+        const bool falling = bounced_ && stance == kAirStance && group == kFallGroup && number == kFall;
+        const bool mounted = in_air && number >= kMountStab && number <= kMountStab + 2;
+        if ((stance == kAirStance && !in_air && !falling) || mounted) {
+            bounced_ = false;  // (knocked off, mounted and the like: not the bounce's flight any more)
+        }
 
         if (!bounced_ && !locked_ && !gave_up_ && had_step && in_air && phase == kAirPhase &&
             (number == kVault || number == kLeap)) {
             Look(g, in, step);  // (an untouched flight: the game's own speed only)
         }
-
-        if (mode_ != Mode::None && !(vaulting || (in_air && number == kVaultAttack))) {
-            Say(g, "flight over: st=%u grp=%u num=%02x y=%.1f", stance, group, number, at.y);
-            mode_ = Mode::None;
-        }
-        if (mode_ == Mode::Native) {
-            Watch(g, in, at, step, vaulting);
-        } else if (mode_ == Mode::Driven) {
-            Drive(g, in, at);
+        if (!bounced_ && vaulting && phase == kAirPhase) {
+            Aim(step.x, step.z, 4.0f);  // (a vault goes forward: that way is the hunter's)
         }
 
-        // After a bounce the game reads no attack button: the vault's air attack is started here (not with R held,
-        // which makes X and A the kinsect's commands)
-        if (bounced_ && vaulting && (in.pressed & (kPadX | kPadA)) != 0 && (in.held & kPadR) == 0) {
+        if (!(vaulting || attacking)) {
+            if (mode_ != Mode::None) {
+                Say(g, "flight over: st=%u grp=%u num=%02x y=%.1f", stance, group, number, at.y);
+                mode_ = Mode::None;
+            }
+            Unwrite();
+        }
+        if (!attacking) {
+            advance_ = -1;
+        }
+        if (mode_ == Mode::Dance) {
+            Watch(g, in, at, step);
+        }
+
+        // A in a vault makes the air attack the advancing slash. After a bounce the game reads no attack button, so X is
+        // started here too. (Not with R held, which makes X and A the kinsect's.)
+        const bool x = (in.pressed & kPadX) != 0, a = !x && (in.pressed & kPadA) != 0;
+        const bool may = (vaulting && phase == kAirPhase) || (falling && !attacked_);
+        if (may && (a || (x && bounced_)) && (in.held & kPadR) == 0) {
             g.StartAction(in.hunter, kWeaponGroup, kVaultAttack);
-            Say(g, "attack after bounce %d, y=%.1f", bounces_, at.y);
-            return;
+            attacked_ = true, vaulting = false, attacking = true;
+            if (a) {
+                Advance(g, in, at, step);
+            }  // (X flies on as it was: along the dance's arc, after a bounce)
+            Say(g, "%s y=%.1f after %d bounces", a ? "advancing slash" : "attack", at.y, bounces_);
+        } else {
+            const bool by_b = (in.pressed & kPadB) != 0 &&
+                              (falling || (in_air && (AirAttack(number) || number == kVault || number == kLeap)));
+            const bool by_hit = in.hit && in_air && AirAttack(number);
+            if (by_b || by_hit) {
+                if (bounces_ >= kMaxBounces || !g.IsLocal(in.hunter)) {
+                    Say(g, "no bounce: num=%02x bounces=%d", number, bounces_);
+                } else {
+                    Jump(g, in, at, step);
+                    vaulting = true, attacking = false;
+                    Say(g, "bounce %d by %s from num=%02x y=%.1f, %s", bounces_, by_hit ? "hit" : "B", number, at.y,
+                        mode_ == Mode::Dance ? "speed written" : "moved from here");
+                }
+            }
         }
 
-        const bool by_b = (in.pressed & kPadB) != 0 && (AirAttack(number) || number == kVault || number == kLeap);
-        const bool by_hit = in.hit && AirAttack(number);
-        if (!(by_b || by_hit) || !in_air) {
-            return;
+        if (mode_ == Mode::Driven) {
+            Drive(g, in, at);
+        } else if (locked_ && (vaulting || attacking)) {
+            Fly(g, in, vaulting);
         }
-        if (bounces_ >= kMaxBounces || !g.IsLocal(in.hunter)) {
-            Say(g, "no bounce: num=%02x bounces=%d", number, bounces_);
-            return;
+        if (advance_ >= 0) {
+            if (advance_ % 4 == 1) {
+                Say(g, "slash %d y=%.1f step=%.1f,%.1f,%.1f", advance_, at.y, step.x, step.y, step.z);
+            }
+            ++advance_;
         }
-        Jump(g, in, at, step);
-        Say(g, "bounce %d by %s from num=%02x y=%.1f, %s", bounces_, by_hit ? "hit" : "B", number, at.y,
-            mode_ == Mode::Native ? "speed written" : "moved from here");
     }
 
 private:
-    enum class Mode { None, Native, Driven };
+    enum class Mode { None, Dance, Driven };
 
     // Three floats in a row that may be the hunter's speed: Per gives the height a frame one unit of them makes.
     struct Spot {
         bool in_record = false, timed = false;  // timed: a unit a frame time (the hunter's), else a unit a `scale`
         std::uint32_t offset = 0;
         float scale = 1.0f, bias = 0.0f;
+        float wrote = kNotWritten;  // its height as it was last left
         std::uint32_t Address(const Input& in) const { return (in_record ? in.record : in.hunter) + offset; }
         float Per(float time) const { return timed ? time : scale; }
     };
@@ -148,93 +192,155 @@ private:
     }
 
     template <class G>
+    static float FrameTime(G& g, const Input& in) {
+        const float time = g.F32(in.hunter + kFrameTime);
+        return time > 0.25f && time < 8.0f ? time : 2.0f;
+    }
+
+    void Unwrite() {
+        for (Spot& spot : spots_) {
+            spot.wrote = kNotWritten;
+        }
+    }
+
+    void Aim(float x, float z, float least) {
+        const float along = std::hypot(x, z);
+        if (along > least) {
+            way_ = Vec{x / along, 0.0f, z / along};
+        }
+    }
+
+    template <class G>
     void Jump(G& g, const Input& in, const Vec& at, const Vec& step) {
         ++bounces_;
-        bounced_ = true;
+        bounced_ = true, attacked_ = false, advance_ = -1;
+        if (locked_) {  // (the speed holds the way it flies, even in a hit's stop)
+            const std::uint32_t a = spots_.front().Address(in);
+            Aim(g.F32(a), g.F32(a + 8), 0.5f);
+        } else {
+            Aim(step.x, step.z, 1.0f);
+        }
         g.StartAction(in.hunter, kWeaponGroup, kVault);
         g.Set8(in.record + kStance, kAirStance);
         g.Set8(in.record + kPhase, kAirPhase);
         g.PlayMotion(in.hunter, kVaultAirMotion);
-        const float along = std::hypot(step.x, step.z);
-        const float keep = along > kDrift ? kDrift / along : 1.0f;
-        drift_ = Vec{step.x * keep, 0.0f, step.z * keep};  // (the way it was going, slowed)
         if (locked_) {
-            WriteSpeed(g, in, true);
-            mode_ = Mode::Native, age_ = 0, moves_ = 0, was_y_ = step.y, rose_ = false;
+            Speed(g, in, kDance.ahead, true, kDance.up);
+            mode_ = Mode::Dance, age_ = 0, moves_ = 0, was_y_ = step.y, rose_ = false;
         } else {
-            TakeOver(g, in, at, step);
+            TakeOver(g, in, at, step, kDance);
         }
     }
 
-    // From here on the hunter is moved along the arc; `step` is what the game moved it by last frame.
+    // A lunge as the air attack starts: World's advancing slash
     template <class G>
-    void TakeOver(G& g, const Input& in, const Vec& at, const Vec& step) {
-        mode_ = Mode::Driven, arc_ = 0;
-        written_ = Vec{at.x - step.x, at.y - step.y, at.z - step.z};
-        Drive(g, in, at);
+    void Advance(G& g, const Input& in, const Vec& at, const Vec& step) {
+        advance_ = 0;
+        if (locked_ && mode_ != Mode::Driven) {
+            mode_ = Mode::None;
+        } else {
+            TakeOver(g, in, at, step, kAdvance);
+        }
     }
 
+    // The speed written: `ahead` forward the way it flies, and `up` if `and_up` (units a second)
     template <class G>
-    void WriteSpeed(G& g, const Input& in, bool height) {
-        const float time = g.F32(in.hunter + kFrameTime);
-        for (const Spot& spot : spots_) {
-            const float per = spot.Per(time);
+    void Speed(G& g, const Input& in, float ahead, bool and_up, float up) {
+        const float time = FrameTime(g, in);
+        for (Spot& spot : spots_) {
+            const float unit = time / 60.0f / spot.Per(time);  // (a unit a second, in the spot's units)
             const std::uint32_t a = spot.Address(in);
-            g.SetF32(a, drift_.x / per);
-            if (height) {
-                g.SetF32(a + 4, kSpeed / per);
+            g.SetF32(a, way_.x * ahead * unit);
+            if (and_up) {
+                spot.wrote = up * unit;
+                g.SetF32(a + 4, spot.wrote);
             }
-            g.SetF32(a + 8, drift_.z / per);
+            g.SetF32(a + 8, way_.z * ahead * unit);
         }
     }
 
-    // The game's own flight with the speed written: that the hunter went up is watched for, and the drift kept.
+    // A flight by the speed: the lunge's or the dance's way forward written, and the move's own pull given.
     template <class G>
-    void Watch(G& g, const Input& in, const Vec& at, const Vec& step, bool vaulting) {
+    void Fly(G& g, const Input& in, bool vaulting) {
+        if (advance_ >= 0 && advance_ < kAdvanceFrames) {
+            Speed(g, in, kAdvance.ahead, advance_ < 2, kAdvance.up);
+        } else if (mode_ == Mode::Dance && vaulting) {
+            Speed(g, in, kDance.ahead, false, 0.0f);
+        }
+        const float time = FrameTime(g, in);
+        for (Spot& spot : spots_) {
+            const std::uint32_t a = spot.Address(in) + 4;
+            float y = g.F32(a);
+            if (y < spot.wrote - 0.05f) {  // (the game has pulled since: not held by a hit's stop, say)
+                float pull = y <= 0.0f ? kFloat : mode_ == Mode::Dance ? kDance.rise : kGamePull;
+                if (advance_ >= 0) {
+                    pull = kAdvance.rise;
+                }
+                y += (kGamePull - pull) * (time / 60.0f) * (time / 60.0f / spot.Per(time));
+                g.SetF32(a, y);
+            }
+            spot.wrote = y;
+        }
+    }
+
+    // The dance's flight with the speed written: that the hunter went up is watched for.
+    template <class G>
+    void Watch(G& g, const Input& in, const Vec& at, const Vec& step) {
         ++age_;
         if (!rose_) {
+            const float half = kDance.up * FrameTime(g, in) / 120.0f;  // (half the dance's first step)
             const bool moving = std::fabs(step.x) + std::fabs(step.y) + std::fabs(step.z) > 0.5f;
-            if (was_y_ > kSpeed / 2.0f) {
+            if (was_y_ > half) {
                 rose_ = true;  // (it was going up as fast already: nothing to tell by)
-            } else if (step.y > kSpeed / 2.0f) {
+            } else if (step.y > half) {
                 rose_ = true, misses_ = 0;
             } else if ((moving && ++moves_ >= 3) || age_ >= 20) {
                 Say(g, "the speed written did not move the hunter (step %.1f): moved from here instead", step.y);
                 if (++misses_ >= 2) {
                     locked_ = false, gave_up_ = true;
                 }
-                TakeOver(g, in, at, step);
+                TakeOver(g, in, at, step, kDance);
                 return;
             }
-        }
-        if (vaulting) {
-            WriteSpeed(g, in, false);  // (the drift kept; the height is the game's from here)
         }
         if (age_ % 4 == 1) {
             Say(g, "flight %d y=%.1f step=%.1f,%.1f,%.1f", age_, at.y, step.x, step.y, step.z);
         }
     }
 
+    // From here on the hunter is moved along `arc`; `step` is what it moved by last frame.
+    template <class G>
+    void TakeOver(G& g, const Input& in, const Vec& at, const Vec& step, const Arc& arc) {
+        const float s = FrameTime(g, in) / 60.0f;  // (seconds a frame)
+        if (mode_ != Mode::Driven) {
+            written_ = Vec{at.x - step.x, at.y - step.y, at.z - step.z};
+        }
+        mode_ = Mode::Driven, frames_ = 0;
+        up_ = arc.up * s, rise_ = arc.rise * s * s, fall_ = arc.fall * s * s, ahead_ = arc.ahead * s;
+    }
+
     // No speed found: the hunter is moved along the arc here, the game's own next step undone ahead of it.
     template <class G>
     void Drive(G& g, const Input& in, const Vec& at) {
-        if (++arc_ > kDrivenLimit) {
+        if (++frames_ > kDrivenLimit) {
             Say(g, "arc too long, ended at y=%.1f", at.y);
             mode_ = Mode::None;
             g.EndAction(in.hunter, in.record);
             return;
         }
+        const float s = FrameTime(g, in) / 60.0f;
         const Vec moved{at.x - written_.x, at.y - written_.y, at.z - written_.z};  // (the game's step last frame)
-        const float speed = std::max(kSpeed - kGravity * static_cast<float>(arc_), kFastestFall);
-        const Vec to{at.x + drift_.x, std::max(at.y + speed, floor_ - kSink), at.z + drift_.z};
-        written_ = Vec{to.x - moved.x, to.y - (moved.y - kGravity), to.z - moved.z};  // (it falls faster each frame)
+        const float up = std::max(up_, kFastestFall * s);
+        const Vec to{at.x + way_.x * ahead_, std::max(at.y + up, floor_ - kSink), at.z + way_.z * ahead_};
+        written_ = Vec{to.x - moved.x, to.y - (moved.y - kGamePull * s * s), to.z - moved.z};  // (it falls faster)
+        up_ -= up_ > 0.0f ? rise_ : fall_;
         for (const std::uint32_t a : {in.unit_pos, in.point}) {
             g.SetF32(a, written_.x);
             g.SetF32(a + 4, written_.y);
             g.SetF32(a + 8, written_.z);
         }
-        if (arc_ % 4 == 1) {
-            Say(g, "arc %d y=%.1f moved=%.1f speed=%.1f", arc_, at.y, moved.y, speed);
+        if (frames_ % 4 == 1) {
+            Say(g, "arc %d y=%.1f moved=%.1f up=%.1f", frames_, at.y, moved.y, up);
         }
     }
 
@@ -263,20 +369,15 @@ private:
         if (std::fabs(step.x) + std::fabs(step.z) < 4.0f || std::fabs(step.y) < 0.5f) {
             return;  // (too little to tell by: a hit's stop, say)
         }
+        ++watched_;
         const float time = g.F32(in.hunter + kFrameTime);
-        if (++watched_ <= 3) {  // (for the log: if the search fails, these tell where to look next)
-            const std::uint32_t a = in.hunter + kModsSpeed;
-            Say(g, "watching: step %.3f %.3f %.3f time %.2f, +cb8 %.3f %.3f %.3f %.3f, +cc8 %.3f %.3f %.3f %.3f",
-                step.x, step.y, step.z, time, g.F32(a), g.F32(a + 4), g.F32(a + 8), g.F32(a + 12), g.F32(a + 16),
-                g.F32(a + 20), g.F32(a + 24), g.F32(a + 28));
-        }
         if (confirms_ == 0) {
             spots_.clear();
             for (const bool in_record : {false, true}) {
                 const std::uint32_t span = in_record ? kRecordSpan : kHunterSpan;
                 for (std::uint32_t offset = 0; offset + 12 <= span && spots_.size() < kSpots; offset += 4) {
                     for (const float scale : {0.0f, 1.0f, 2.0f, 0.5f, 1.0f / 30.0f}) {  // (0: the frame time)
-                        Spot spot{in_record, scale == 0.0f, offset, scale, 0.0f};
+                        Spot spot{in_record, scale == 0.0f, offset, scale};
                         if (Fits(g, in, spot, time, step, spot.bias)) {
                             spots_.push_back(spot);
                             break;
@@ -306,10 +407,11 @@ private:
 
     std::uint32_t hunter_ = 0;
     Mode mode_ = Mode::None;
-    int bounces_ = 0, ground_ = 0, arc_ = 0, age_ = 0, moves_ = 0, confirms_ = 0, watched_ = 0, misses_ = 0;
-    bool bounced_ = false, have_last_ = false, locked_ = false, gave_up_ = false, rose_ = false;
-    float floor_ = -1.0e9f, was_y_ = 0.0f;
-    Vec last_, written_, drift_;
+    int bounces_ = 0, ground_ = 0, frames_ = 0, age_ = 0, moves_ = 0, confirms_ = 0, watched_ = 0, misses_ = 0;
+    int advance_ = -1;  // frames of the lunge under way, or -1
+    bool bounced_ = false, attacked_ = false, have_last_ = false, locked_ = false, gave_up_ = false, rose_ = false;
+    float floor_ = -1.0e9f, was_y_ = 0.0f, up_ = 0.0f, rise_ = 0.0f, fall_ = 0.0f, ahead_ = 0.0f;
+    Vec last_, written_, way_{0.0f, 0.0f, 1.0f};
     std::vector<Spot> spots_;
 };
 
